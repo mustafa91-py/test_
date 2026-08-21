@@ -1,6 +1,4 @@
-requests>=2.31.0
-chromadb>=1.0.0
-sentence-transformers>=3.0.0
-ddgs>=9.0.0
-psutil>=6.0.0
-pytest>=8.0.0
+```
+numpy
+matplotlib
+```

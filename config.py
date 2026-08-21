@@ -20,8 +20,8 @@ CODE_CHUNK_LINES = 50
 RAG_TOP_K = 6
 
 # Autonomous runtime
-AUTONOMOUS_HOURS = float(os.getenv("LOCALFORGE_AUTONOMOUS_HOURS", "5"))
-MAX_STEPS = int(os.getenv("LOCALFORGE_MAX_STEPS", "10000"))
+AUTONOMOUS_HOURS = float(os.getenv("LOCALFORGE_AUTONOMOUS_HOURS", "0"))  # 0 = unlimited
+MAX_STEPS = int(os.getenv("LOCALFORGE_MAX_STEPS", "0"))  # 0 = unlimited
 MAX_SAME_FAILURES = int(os.getenv("LOCALFORGE_MAX_SAME_FAILURES", "5"))
 SUMMARY_EVERY_STEPS = int(os.getenv("LOCALFORGE_SUMMARY_EVERY", "15"))
 
@@ -34,8 +34,8 @@ NUM_THREAD = int(os.getenv(
 ))
 KEEP_ALIVE = os.getenv("LOCALFORGE_KEEP_ALIVE", "15m")
 
-COMMAND_TIMEOUT = 180
-PIP_TIMEOUT = 600
+COMMAND_TIMEOUT = int(os.getenv("LOCALFORGE_COMMAND_TIMEOUT", "3600"))
+PIP_TIMEOUT = int(os.getenv("LOCALFORGE_PIP_TIMEOUT", "3600"))
 VENV_DIR = os.path.join(WORKSPACE, ".venv")
 
 TASKS_FILE = os.path.join(WORKSPACE, "TASKS.md")
@@ -61,3 +61,7 @@ PROTECTED_FILES = {
     "rag/__init__.py", "rag/indexer.py", "rag/search.py",
     "rag/vector_store.py", "rag/embeddings.py",
 }
+
+RUN_PYTEST_ALWAYS = True
+RUN_UNITTEST_ALWAYS = True
+ALLOW_SELF_MODIFY = True

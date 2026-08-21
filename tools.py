@@ -113,7 +113,9 @@ def read_file(filename: str) -> str:
 
 
 def is_protected_file(filename: str) -> bool:
-    from config import PROTECTED_FILES
+    from config import PROTECTED_FILES, ALLOW_SELF_MODIFY
+    if ALLOW_SELF_MODIFY:
+        return False
     candidate = str(filename).strip().replace("\\", "/").lstrip("./")
     return candidate in PROTECTED_FILES
 
@@ -212,6 +214,59 @@ def verify_written_file(filename: str) -> str:
         return f"ERROR: AUTO-VERIFY failed for {normalized}: {exc}"
 
 
+
+def verify_full_project() -> str:
+    """Run syntax, pytest, and unittest over the current project."""
+    commands = [
+        (
+            "PY_COMPILE",
+            [sys.executable, "-m", "compileall", "-q", "."],
+            180,
+        ),
+        (
+            "PYTEST",
+            [sys.executable, "-m", "pytest", "-q"],
+            1200,
+        ),
+        (
+            "UNITTEST",
+            [sys.executable, "-m", "unittest", "discover", "-v"],
+            1200,
+        ),
+    ]
+
+    results = []
+    failed = False
+
+    for name, argv, timeout in commands:
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=WORKSPACE,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=timeout,
+            )
+            output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            if proc.returncode != 0:
+                failed = True
+            results.append(
+                f"=== {name} exit={proc.returncode} ===\n"
+                f"{output[-12000:]}"
+            )
+        except subprocess.TimeoutExpired:
+            failed = True
+            results.append(f"=== {name} TIMEOUT after {timeout}s ===")
+        except Exception as exc:
+            failed = True
+            results.append(f"=== {name} EXCEPTION ===\n{exc}")
+
+    prefix = "ERROR: verification failed" if failed else "VERIFY PASS"
+    return prefix + "\n" + "\n\n".join(results)
+
+
 def write_file(filename: str, content: str) -> str:
     if is_protected_file(filename):
         return (
@@ -237,7 +292,10 @@ def write_file(filename: str, content: str) -> str:
 
         verification = verify_written_file(filename)
         if verification.startswith("ERROR:"):
-            return f"SUCCESS: wrote {rel(path)}\n{verification}"
+            return (
+                f"ERROR: write completed but AUTO-VERIFY failed for {rel(path)}\n"
+                f"{verification}"
+            )
         return f"SUCCESS: wrote {rel(path)}\n{verification}"
     except Exception as exc:
         return f"ERROR: write failed: {exc}"

@@ -42,6 +42,7 @@ from tools import (
     search_code,
     index_project,
     hardware_status,
+    verify_full_project,
 )
 from prompts import MASTER_AGENT_PROMPT, SUMMARY_PROMPT, PLAN_PROMPT
 from plan_parser import parse_plan_tasks, normalize_tasks_markdown
@@ -463,8 +464,13 @@ def dispatch(command: str, param: str, instruction: str, content: str, task_id: 
     if command == "SEARCH_WEB":
         return search_web(param)
 
-    if command in {"CMD", "TEST"}:
-        return run_command(param or "python -m pytest -q")
+    if command == "TEST":
+        return verify_full_project()
+
+    if command == "CMD":
+        if not param:
+            return "ERROR: CMD requires a command"
+        return run_command(param)
 
     if command == "WRITE":
         if not content:
@@ -508,6 +514,132 @@ def dispatch(command: str, param: str, instruction: str, content: str, task_id: 
 # Main loop
 # ------------------------------------------------------------
 
+
+def create_repair_plan(
+    goal: str,
+    task_id: int,
+    task_title: str,
+    failed_file: str,
+    error_output: str,
+    recent_events: list[str],
+):
+    prompt = f"""
+{MASTER_AGENT_PROMPT}
+
+REPAIR MODE — the runtime has detected a real verification failure.
+
+USER GOAL:
+{goal}
+
+CURRENT TASK:
+Adım {task_id}: {task_title}
+
+FAILED FILE:
+{failed_file}
+
+ACTUAL ERROR:
+{error_output}
+
+RECENT EVENTS:
+{chr(10).join(recent_events[-10:])}
+
+First diagnose the actual error.
+Then return:
+Your repair must be verified with BOTH pytest and unittest before claiming success.
+
+<REPAIR_PLAN>
+1. ...
+2. ...
+</REPAIR_PLAN>
+<COMMAND>READ|SEARCH_CODE|SEARCH_WEB|WRITE|CMD|TEST</COMMAND>
+<PARAM>...</PARAM>
+<INSTRUCTION>immediate repair action</INSTRUCTION>
+<CONTENT>complete file contents only for WRITE</CONTENT>
+
+Do not use TASK_DONE here.
+Do not invent test results.
+Fix the observed error and then verify it.
+"""
+    started = time.perf_counter()
+    response = ask_agent(
+        prompt,
+        max_tokens=2600,
+        ctx=CONTEXT_SIZE,
+    )
+    event("REPAIR PLAN LATENCY", f"{time.perf_counter() - started:.2f}s")
+    show("QWEN REPAIR PLAN", response)
+    return (
+        tag(response, "REPAIR_PLAN"),
+        tag(response, "COMMAND").upper(),
+        tag(response, "PARAM"),
+        tag(response, "INSTRUCTION"),
+        tag(response, "CONTENT"),
+    )
+
+
+def repair_after_verify_failure(
+    goal: str,
+    task_id: int,
+    task_title: str,
+    failed_file: str,
+    error_output: str,
+    recent_events: list[str],
+    max_repairs: int = 3,
+) -> str:
+    last_error = error_output
+
+    for repair_no in range(1, max_repairs + 1):
+        terminal_banner(f"REPAIR {repair_no}/{max_repairs}")
+
+        plan, command, param, instruction, content = create_repair_plan(
+            goal,
+            task_id,
+            task_title,
+            failed_file,
+            last_error,
+            recent_events,
+        )
+
+        if plan:
+            show("REPAIR PLAN", plan)
+
+        if command not in {"READ", "SEARCH_CODE", "SEARCH_WEB", "WRITE", "CMD", "TEST"}:
+            return f"ERROR: invalid repair command {command}"
+
+        result = dispatch(
+            command,
+            param,
+            instruction,
+            content,
+            task_id,
+        )
+        show("REPAIR ACTION RESULT", result)
+
+        recent_events.append(
+            f"REPAIR {repair_no}: {command} {param} -> {result[:1200]}"
+        )
+
+        if command == "WRITE":
+            if "AUTO-VERIFY PASS" in result:
+                event("REPAIR VERIFIED", failed_file)
+                return result
+            last_error = result
+            continue
+
+        if command in {"CMD", "TEST"}:
+            if not result.startswith("ERROR"):
+                return result
+            last_error = result
+            continue
+
+        last_error = result
+
+    return (
+        f"ERROR: repair budget exhausted for {failed_file}\\n"
+        f"{last_error[:3000]}"
+    )
+
+
 def run_agent() -> None:
     init_db()
 
@@ -528,7 +660,11 @@ def run_agent() -> None:
     event("USER GOAL", goal)
 
     started = datetime.now()
-    deadline = started + timedelta(hours=AUTONOMOUS_HOURS)
+    deadline = (
+        None
+        if AUTONOMOUS_HOURS <= 0
+        else started + timedelta(hours=AUTONOMOUS_HOURS)
+    )
 
     events: list[str] = []
     failure_counts: dict[str, int] = {}
@@ -570,8 +706,10 @@ def run_agent() -> None:
     # --------------------------------------------------------
     terminal_banner("PHASE 3/5 — TASK LOOP")
 
-    for step in range(1, MAX_STEPS + 1):
-        if datetime.now() >= deadline:
+    step = 0
+    while MAX_STEPS <= 0 or step < MAX_STEPS:
+        step += 1
+        if deadline is not None and datetime.now() >= deadline:
             event("DEADLINE", "autonomous time limit reached")
             events.append("Autonomous deadline reached.")
             break
@@ -641,7 +779,7 @@ Rules:
 
         response = ask_agent(
             controller_prompt,
-            max_tokens=6400,
+            max_tokens=3200,
             ctx=CONTEXT_SIZE,
         )
 
@@ -707,7 +845,7 @@ Rules:
                         last_action,
                         last_result,
                     ),
-                    max_tokens=6400,
+                    max_tokens=2600,
                     ctx=CONTEXT_SIZE,
                 )
 
@@ -832,6 +970,53 @@ Rules:
         last_result = str(result)
 
         show("TOOL RESULT", result)
+
+        if (
+            command in {"WRITE", "CMD", "TEST"}
+            and str(result).startswith(("ERROR:", "SUCCESS:"))
+            and (
+                "AUTO-VERIFY" in str(result)
+                and "failed" in str(result)
+                or "PYTEST" in str(result)
+                or "UNITTEST" in str(result)
+                or "Traceback" in str(result)
+                or "FAILED" in str(result)
+            )
+        ):
+            result = repair_after_verify_failure(
+                goal,
+                task_id,
+                task_title,
+                param,
+                result,
+                events,
+                max_repairs=3,
+            )
+            last_result = str(result)
+            show("REPAIR FINAL RESULT", result)
+            events.append(
+                f"REPAIR FINAL: task={task_id} file={param} result={result[:1200]}"
+            )
+
+        elif (
+            command in {"CMD", "TEST"}
+            and str(result).startswith("ERROR:")
+            and ("Traceback" in str(result) or "SyntaxError" in str(result))
+        ):
+            result = repair_after_verify_failure(
+                goal,
+                task_id,
+                task_title,
+                param,
+                result,
+                events,
+                max_repairs=3,
+            )
+            last_result = str(result)
+            show("REPAIR FINAL RESULT", result)
+            events.append(
+                f"REPAIR FINAL: task={task_id} command={command} result={result[:1200]}"
+            )
 
         log_step(
             step,
