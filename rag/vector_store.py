@@ -1,24 +1,47 @@
+from __future__ import annotations
+
 from config import CHROMA_DIR, CHROMA_COLLECTION
+
 
 class VectorStore:
     def __init__(self):
         try:
             import chromadb
         except ImportError as exc:
-            raise RuntimeError('chromadb is required for RAG.') from exc
+            raise RuntimeError(
+                "chromadb is not installed. "
+                "Restart LocalForge so bootstrap.py can install it."
+            ) from exc
+
         self.client = chromadb.PersistentClient(path=CHROMA_DIR)
         self.collection = self.client.get_or_create_collection(
-            name=CHROMA_COLLECTION, metadata={'hnsw:space': 'cosine'}
+            name=CHROMA_COLLECTION,
+            metadata={"hnsw:space": "cosine"},
         )
-    def ids_for_file(self, path):
-        return self.collection.get(where={'path': path}, include=[]).get('ids', [])
-    def delete_file(self, path):
-        ids = self.ids_for_file(path)
+
+    def ids_for_file(self, rel_path):
+        result = self.collection.get(where={"path": rel_path}, include=[])
+        return result.get("ids", [])
+
+    def delete_file(self, rel_path):
+        ids = self.ids_for_file(rel_path)
         if ids:
             self.collection.delete(ids=ids)
-    def add(self, ids, docs, metas, vectors):
-        self.collection.add(ids=ids, documents=docs, metadatas=metas, embeddings=vectors)
-    def query(self, vector, n):
-        return self.collection.query(query_embeddings=[vector], n_results=n, include=['documents','metadatas','distances'])
+
+    def add(self, ids, documents, metadatas, embeddings):
+        self.collection.add(
+            ids=ids,
+            documents=documents,
+            metadatas=metadatas,
+            embeddings=embeddings,
+        )
+
+    def query(self, embedding, n_results):
+        return self.collection.query(
+            query_embeddings=[embedding],
+            n_results=n_results,
+            include=["documents", "metadatas", "distances"],
+        )
+
     def count(self):
         return self.collection.count()

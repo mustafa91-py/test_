@@ -1,1 +1,0 @@
-Create an OOP-based arithmetic module that includes methods for addition, subtraction, multiplication, and division. Ensure each method takes two parameters and returns the result of the operation.

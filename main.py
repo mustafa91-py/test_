@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import re
+import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from bootstrap import ensure_dependencies
+
 if not ensure_dependencies():
     raise SystemExit("Dependency installation failed.")
 
@@ -18,112 +21,121 @@ from config import (
     CONTEXT_SIZE,
 )
 from db_manager import (
-    init_db, log_step, log_task_event, log_summary,
-    search_memory, learn_new, completed_tasks, installs,
+    init_db,
+    log_step,
+    log_task_event,
+    log_summary,
+    search_memory,
+    learn_new,
+    completed_tasks,
+    installs,
 )
 from llm_service import ask_agent, unload_agent
 from tools import (
-    list_dir, read_file, write_file, delete_file, run_command,
-    rollback_action, search_web, search_code, index_project, hardware_status,
+    list_dir,
+    read_file,
+    write_file,
+    delete_file,
+    run_command,
+    rollback_action,
+    search_web,
+    search_code,
+    index_project,
+    hardware_status,
 )
 from prompts import MASTER_AGENT_PROMPT, SUMMARY_PROMPT, PLAN_PROMPT
+from plan_parser import parse_plan_tasks, normalize_tasks_markdown
 
 
-def tag(text, name, default=""):
-    m = re.search(rf"<{name}>(.*?)</{name}>", text or "", re.DOTALL | re.IGNORECASE)
-    return m.group(1).strip() if m else default
+# ------------------------------------------------------------
+# Terminal
+# ------------------------------------------------------------
+
+def terminal_banner(title: str) -> None:
+    print("\n" + "=" * 90, flush=True)
+    print(f"[{datetime.now():%H:%M:%S}] {title}", flush=True)
+    print("=" * 90, flush=True)
 
 
-def read_tasks():
+def event(label: str, value: str = "") -> None:
+    print(f"[{datetime.now():%H:%M:%S}] {label}: {value}", flush=True)
+
+
+def show(label: str, value) -> None:
+    print(f"\n----- {label} BEGIN -----", flush=True)
+    print(str(value).rstrip(), flush=True)
+    print(f"----- {label} END -----", flush=True)
+
+
+# ------------------------------------------------------------
+# XML parsing
+# ------------------------------------------------------------
+
+def tag(text: str, name: str, default: str = "") -> str:
+    match = re.search(
+        rf"<{name}>(.*?)</{name}>",
+        text or "",
+        re.DOTALL | re.IGNORECASE,
+    )
+    return match.group(1).strip() if match else default
+
+
+# ------------------------------------------------------------
+# TASKS.md
+# ------------------------------------------------------------
+
+def read_tasks() -> str:
     try:
         return Path(TASKS_FILE).read_text(encoding="utf-8")
     except Exception:
         return ""
 
 
-def get_current_task():
+def show_tasks() -> None:
+    show("TASKS.md CURRENT", read_tasks() or "(missing)")
+
+
+def current_task():
     for line in read_tasks().splitlines():
-        m = re.match(r"^- \[ \] Adım (\d+):\s*(.+)$", line.strip())
-        if m:
-            return int(m.group(1)), m.group(2).strip()
+        match = re.match(r"^- \[ \] Adım (\d+):\s*(.+)$", line.strip())
+        if match:
+            return int(match.group(1)), match.group(2).strip()
     return None, None
 
 
-def get_task_count():
-    return sum(
-        1 for line in read_tasks().splitlines()
-        if re.match(r"^- \[[ xX]\] Adım \d+:", line.strip())
-    )
+def task_count() -> int:
+    return len(parse_plan_tasks(read_tasks()))
 
 
-def create_plan(goal):
-    prompt = f"""
-{MASTER_AGENT_PROMPT}
+def set_current_task(task_id) -> None:
+    text = read_tasks()
+    lines = []
+    replaced = False
 
-MANDATORY FIRST ACTION:
-Create TASKS.md before ANY implementation.
+    for line in text.splitlines():
+        if line.startswith("- Current task:"):
+            value = task_id if task_id is not None else "NONE"
+            lines.append(f"- Current task: {value}")
+            replaced = True
+        else:
+            lines.append(line)
 
-USER GOAL:
-<USER_TASK>
-{goal}
-</USER_TASK>
+    if not replaced:
+        lines.extend(
+            [
+                "",
+                "## Autonomous State",
+                f"- Current task: {task_id}",
+            ]
+        )
 
-{PLAN_PROMPT}
-
-Return only:
-<STATE>PLAN</STATE>
-<COMMAND>WRITE</COMMAND>
-<PARAM>TASKS.md</PARAM>
-<INSTRUCTION>complete TASKS.md content</INSTRUCTION>
-"""
-    response = ask_agent(prompt, max_tokens=2800, ctx=CONTEXT_SIZE)
-
-    command = tag(response, "COMMAND").upper()
-    param = tag(response, "PARAM")
-    instruction = tag(response, "INSTRUCTION")
-
-    if command == "WRITE" and param.upper() == "TASKS.MD" and instruction:
-        result = write_file("TASKS.md", instruction)
-    else:
-        fallback = f"""# LocalForge Master Plan
-
-Created: {datetime.now().isoformat(timespec='seconds')}
-
-## User Goal
-{goal}
-
-## Tasks
-- [ ] Adım 1: Inspect the project and define exact requirements.
-- [ ] Adım 2: Search relevant code using semantic RAG.
-- [ ] Adım 3: Decide architecture and affected files.
-- [ ] Adım 4: Implement the core functionality.
-- [ ] Adım 5: Create or update tests.
-- [ ] Adım 6: Run focused tests.
-- [ ] Adım 7: Analyze and fix failures.
-- [ ] Adım 8: Run the broader test suite.
-- [ ] Adım 9: Fix integration regressions.
-- [ ] Adım 10: Review edge cases and error handling.
-- [ ] Adım 11: Review types and documentation.
-- [ ] Adım 12: Perform final verification.
-
-## Autonomous State
-- Current task: 1
-"""
-        result = write_file("TASKS.md", fallback)
-
-    if result.startswith("ERROR"):
-        raise RuntimeError(result)
-
-    count = get_task_count()
-    if not 10 <= count <= 15:
-        raise RuntimeError(f"TASKS.md contains {count} tasks; expected 10-15.")
-
-    return result
+    write_file("TASKS.md", "\n".join(lines) + "\n")
 
 
-def mark_task(task_id, skipped=False, detail=""):
+def update_task(task_id: int, skipped: bool, detail: str) -> str:
     text = read_tasks()
     pattern = re.compile(rf"^- \[[ xX]\] Adım {task_id}:\s*(.+)$")
+
     lines = []
     found = False
 
@@ -148,136 +160,451 @@ def mark_task(task_id, skipped=False, detail=""):
     return f"TASK {task_id} {status}"
 
 
-def update_current_task(task_id):
-    text = read_tasks()
-    lines = []
-    changed = False
-    for line in text.splitlines():
-        if line.startswith("- Current task:"):
-            lines.append(f"- Current task: {task_id if task_id is not None else 'NONE'}")
-            changed = True
-        else:
-            lines.append(line)
-    if not changed:
-        lines.extend(["", "## Autonomous State", f"- Current task: {task_id}"])
-    write_file("TASKS.md", "\n".join(lines) + "\n")
+# ------------------------------------------------------------
+# Adaptive planning
+# ------------------------------------------------------------
+
+def estimate_plan_size(goal: str) -> int:
+    text = (goal or "").lower()
+
+    complex_terms = (
+        "migrate",
+        "refactor",
+        "architecture",
+        "api",
+        "database",
+        "authentication",
+        "deploy",
+        "integration",
+        "docker",
+        "framework",
+        "server",
+        "multiple files",
+        "multi-file",
+    )
+
+    if any(term in text for term in complex_terms):
+        return 12
+
+    if len(text.split()) <= 12:
+        return 7
+
+    return 9
 
 
-def summarize(goal, step, task_id, title, events):
+def create_fallback_plan(goal: str) -> str:
+    if estimate_plan_size(goal) <= 9:
+        tasks = [
+            "Inspect the project and define exact requirements.",
+            "Search relevant code with semantic RAG.",
+            "Decide the minimal implementation and affected files.",
+            "Implement the functionality.",
+            "Create or update tests and run them.",
+            "Fix failures and rerun verification.",
+            "Final review and verification.",
+        ]
+    else:
+        tasks = [
+            "Inspect the project and define exact requirements.",
+            "Search relevant code with semantic RAG.",
+            "Decide architecture and affected files.",
+            "Implement the core functionality.",
+            "Create or update tests.",
+            "Run focused tests.",
+            "Analyze and fix failures.",
+            "Run the broader test suite.",
+            "Fix integration regressions.",
+            "Review edge cases and error handling.",
+            "Review type hints and documentation.",
+            "Perform final verification.",
+        ]
+
+    lines = [
+        "# LocalForge Master Plan",
+        "",
+        f"Created: {datetime.now().isoformat(timespec='seconds')}",
+        "",
+        "## User Goal",
+        goal,
+        "",
+        "## Tasks",
+    ]
+
+    for index, title in enumerate(tasks, 1):
+        lines.append(f"- [ ] Adım {index}: {title}")
+
+    lines.extend(
+        [
+            "",
+            "## Autonomous State",
+            "- Current task: 1",
+            f"- Started: {datetime.now().isoformat(timespec='seconds')}",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def create_plan(goal: str) -> None:
+    prompt = f"""
+{MASTER_AGENT_PROMPT}
+
+MANDATORY FIRST ACTION:
+Create TASKS.md before any implementation.
+
+USER GOAL:
+<USER_TASK>
+{goal}
+</USER_TASK>
+
+{PLAN_PROMPT}
+
+Return an ordered numbered plan.
+For simple tasks use about 6-9 steps.
+For complex tasks use 10-15 steps.
+Do not write application source code.
+"""
+
+    event("PLAN", "calling Qwen")
+    started = time.perf_counter()
+
+    response = ask_agent(
+        prompt,
+        max_tokens=2800,
+        ctx=CONTEXT_SIZE,
+    )
+
+    event("PLAN LATENCY", f"{time.perf_counter() - started:.2f}s")
+    show("QWEN PLAN", response)
+
+    raw_plan = tag(response, "CONTENT") or response
+    normalized = normalize_tasks_markdown(goal, raw_plan)
+
+    if normalized is None:
+        event("PLAN FORMAT", "unusable plan; deterministic fallback used")
+        normalized = create_fallback_plan(goal)
+
+    result = write_file("TASKS.md", normalized)
+    if result.startswith("ERROR"):
+        raise RuntimeError(result)
+
+    count = task_count()
+    minimum = 10 if estimate_plan_size(goal) >= 10 else 6
+
+    if not minimum <= count <= 15:
+        raise RuntimeError(
+            f"TASKS.md has {count} tasks; expected {minimum}-15."
+        )
+
+    event("TASK COUNT", str(count))
+    show("NORMALIZED TASKS", normalized)
+    show_tasks()
+
+
+# ------------------------------------------------------------
+# Agent state / anti-loop
+# ------------------------------------------------------------
+
+def action_signature(task_id, command, param) -> str:
+    return (
+        f"{task_id}:"
+        f"{(command or '').strip().upper()}:"
+        f"{(param or '').strip().replace(chr(92), '/').lower()}"
+    )
+
+
+def is_forbidden_action(command: str, param: str) -> bool:
+    return (
+        (command or "").strip().upper() == "READ"
+        and (param or "").strip().replace("\\", "/").lower() == "tasks.md"
+    )
+
+
+
+def task_has_evidence(task_id: int, task_title: str) -> bool:
+    """Deterministic evidence checks for tasks that can be completed safely."""
+    title = (task_title or "").lower()
+
+    if any(word in title for word in ("requirement", "requirements", "scope")):
+        candidates = (
+            "REQUIREMENTS.md",
+            "requirements.md",
+            "REQUIREMENTS.txt",
+        )
+        for filename in candidates:
+            path = Path(root_path()) / filename
+            if path.is_file() and path.stat().st_size > 50:
+                return True
+
+    if any(word in title for word in ("test", "testing", "verification", "verify")):
+        # A passing pytest/compile result must be logged by the current step.
+        return False
+
+    return False
+
+
+def root_path() -> str:
+    return str(Path(__file__).resolve().parent)
+
+
+def emergency_task_transition(task_id: int, task_title: str, last_action: str, last_result: str) -> str:
+    """
+    Final deterministic escape hatch.
+    We never call the LLM recursively forever.
+    """
+    if task_has_evidence(task_id, task_title):
+        return update_task(
+            task_id,
+            False,
+            "Automatically completed after deterministic artifact evidence was found "
+            "and the model repeatedly failed to advance the task.",
+        )
+
+    return update_task(
+        task_id,
+        True,
+        "Skipped after recovery commands repeatedly failed to produce progress.",
+    )
+
+
+def recovery_prompt(task_id: int, task_title: str, last_action: str, last_result: str) -> str:
+    return f"""
+STALLED TASK RECOVERY
+
+CURRENT TASK:
+Adım {task_id}: {task_title}
+
+LAST ACTION:
+{last_action}
+
+LAST RESULT:
+{last_result[:1500]}
+
+TASKS.md is already fully included in your context.
+
+NEVER READ TASKS.md.
+NEVER repeat the previous action without new evidence.
+
+Choose exactly one new progress-making action:
+SEARCH_CODE
+SEARCH_WEB
+READ a relevant source file
+WRITE an application file
+CMD
+TEST
+TASK_DONE when the task is actually complete
+
+For a requirements/design task:
+1. create the artifact once,
+2. inspect the artifact,
+3. mark TASK_DONE with evidence.
+"""
+
+
+def deterministic_escape(task_id, task_title, events):
+    title = (task_title or "").lower()
+    if "requirement" in title or "scope" in title:
+        for name in ("REQUIREMENTS.md", "requirements.md", "REQUIREMENTS.txt"):
+            path = Path(name)
+            if path.is_file() and path.stat().st_size > 100:
+                return mark_task(
+                    task_id,
+                    False,
+                    "Completed automatically: required artifact exists after bounded recovery.",
+                )
+    return mark_task(
+        task_id,
+        True,
+        "Skipped after bounded recovery failed to produce progress.",
+    )
+
+
+def summarize(goal: str, step: int, task_id: int, title: str, events: list[str]) -> str:
     prompt = (
         f"{SUMMARY_PROMPT}\n\n"
         f"GOAL:\n{goal}\n"
-        f"STEP={step}\nCURRENT TASK={task_id}: {title}\n\n"
-        f"TASKS.MD:\n{read_tasks()}\n\n"
+        f"STEP={step}\n"
+        f"CURRENT TASK={task_id}: {title}\n"
+        f"TASKS.MD:\n{read_tasks()}\n"
         f"RECENT EVENTS:\n" + "\n".join(events[-18:])
     )
-    response = ask_agent(prompt, max_tokens=1500, ctx=min(CONTEXT_SIZE, 6144))
+
+    started = time.perf_counter()
+
+    response = ask_agent(
+        prompt,
+        max_tokens=1500,
+        ctx=min(CONTEXT_SIZE, 6144),
+    )
+
+    event("SUMMARY LATENCY", f"{time.perf_counter() - started:.2f}s")
+    show("QWEN SUMMARY", response)
     log_summary(step, response)
+
     return response
 
 
-def dispatch(command, param, instruction, task_id):
+# ------------------------------------------------------------
+# Tool dispatch
+# ------------------------------------------------------------
+
+def dispatch(command: str, param: str, instruction: str, content: str, task_id: int) -> str:
     command = command.upper()
+    event("DISPATCH", f"{command} param={param}")
+
     if command == "LIST":
         return list_dir()
+
     if command == "READ":
         return read_file(param)
+
     if command == "SEARCH_CODE":
         return search_code(param)
+
     if command == "SEARCH_WEB":
         return search_web(param)
+
     if command in {"CMD", "TEST"}:
         return run_command(param or "python -m pytest -q")
+
     if command == "WRITE":
-        return write_file(param, instruction)
+        if not content:
+            return "ERROR: WRITE requires CONTENT."
+        return write_file(param, content)
+
     if command == "DELETE":
         return delete_file(param)
+
     if command == "SEARCH_MEMORY":
         return search_memory(param)
+
     if command == "LEARN":
         return learn_new(param, instruction)
+
     if command == "ROLLBACK":
         return rollback_action()
+
     if command == "STATUS":
         return hardware_status()
+
     if command == "TASK_DONE":
         target = int(param) if param.isdigit() else task_id
-        return mark_task(target, False, instruction) if target is not None else "ERROR: no task id"
+        if target is None:
+            return "ERROR: no task id"
+        return update_task(target, False, instruction)
+
     if command == "SKIP_TASK":
         target = int(param) if param.isdigit() else task_id
-        return mark_task(target, True, instruction) if target is not None else "ERROR: no task id"
+        if target is None:
+            return "ERROR: no task id"
+        return update_task(target, True, instruction)
+
     if command == "DONE":
         return "DONE"
+
     return f"ERROR: invalid command {command}"
 
 
-def run_agent():
+# ------------------------------------------------------------
+# Main loop
+# ------------------------------------------------------------
+
+def run_agent() -> None:
     init_db()
 
-    print("=" * 78)
-    print("LOCALFORGE — QWEN TASK-DRIVEN MASTER AGENT")
-    print(f"MODEL: {MODEL}")
-    print("=" * 78)
+    terminal_banner("LOCALFORGE — QWEN MASTER AGENT")
+    print("MODEL:", MODEL, flush=True)
+    print("PYTHON:", sys.executable, flush=True)
 
+    terminal_banner("USER INPUT")
     goal = input("Görev:\n> ").strip()
+
     if not goal:
         return
 
     if len(goal) > 12000:
         goal = goal[:12000]
-        print("[INPUT] Long input truncated to 12000 characters.")
+        event("INPUT", "truncated to 12000 characters")
+
+    event("USER GOAL", goal)
 
     started = datetime.now()
     deadline = started + timedelta(hours=AUTONOMOUS_HOURS)
 
-    events = []
-    failure_counts = {}
+    events: list[str] = []
+    failure_counts: dict[str, int] = {}
+    recent_actions: list[str] = []
+    recovery_attempts: dict[int, int] = {}
+    recovery_counts: dict[int, int] = {}
+
+    last_action = ""
+    last_result = ""
     state_summary = ""
 
-    print("\n[1/5] PLAN — TASKS.md oluşturuluyor...")
+    # --------------------------------------------------------
+    # PHASE 1: PLAN FIRST
+    # --------------------------------------------------------
+    terminal_banner("PHASE 1/5 — TASKS.md PLAN")
+
     try:
-        result = create_plan(goal)
-        print(result)
-        events.append("PLAN: " + result)
+        create_plan(goal)
     except Exception as exc:
-        print("[FATAL] TASKS.md oluşturulamadı:", exc)
-        print("No implementation was executed.")
+        event("FATAL", str(exc))
+        event("STOP", "No implementation was executed.")
         return
 
-    print(f"[PLAN] {get_task_count()} tasks created.")
-    print("\n[2/5] RAG — project indexing...")
+    # --------------------------------------------------------
+    # PHASE 2: RAG
+    # --------------------------------------------------------
+    terminal_banner("PHASE 2/5 — RAG INDEX")
+
     try:
         status = index_project()
-        print(status)
+        event("RAG", status)
         events.append("RAG: " + status)
     except Exception as exc:
+        event("RAG ERROR", str(exc))
         events.append(f"RAG ERROR: {exc}")
-        print("[RAG ERROR]", exc)
+
+    # --------------------------------------------------------
+    # PHASE 3: TASK LOOP
+    # --------------------------------------------------------
+    terminal_banner("PHASE 3/5 — TASK LOOP")
 
     for step in range(1, MAX_STEPS + 1):
         if datetime.now() >= deadline:
-            events.append("Autonomous 5-hour deadline reached.")
+            event("DEADLINE", "autonomous time limit reached")
+            events.append("Autonomous deadline reached.")
             break
 
-        task_id, task_title = get_current_task()
+        task_id, task_title = current_task()
+
         if task_id is None:
-            print("[TASKS] All tasks complete.")
+            event("TASKS", "all tasks complete")
             break
 
-        update_current_task(task_id)
+        set_current_task(task_id)
+
+        terminal_banner(f"STEP {step} — TASK {task_id}")
+        event("CURRENT TASK", f"Adım {task_id}: {task_title}")
+        show_tasks()
 
         if step == 1 or step % SUMMARY_EVERY_STEPS == 0:
             state_summary = summarize(
-                goal, step, task_id, task_title, events
+                goal,
+                step,
+                task_id,
+                task_title,
+                events,
             )
 
         controller_prompt = f"""
 {MASTER_AGENT_PROMPT}
 
-IMPORTANT:
-The plan has already been created.
+The master plan already exists.
 Do NOT create a new plan.
-TASKS.md is the authoritative source of task order.
+
+TASKS.md is authoritative.
+NEVER use READ on TASKS.md; its full contents are already in this prompt.
 
 USER GOAL:
 {goal}
@@ -291,34 +618,200 @@ TASKS.MD:
 STATE SUMMARY:
 {state_summary}
 
+LAST ACTION:
+{last_action or "(none)"}
+
+LAST RESULT:
+{last_result[:1500] or "(none)"}
+
 RECENT EVENTS:
 {chr(10).join(events[-15:])}
 
-Work ONLY on the current unchecked task.
-Do not jump ahead.
-Use TASK_DONE only when the current step has evidence of completion.
+Rules:
+- Work ONLY on the current unchecked task.
+- Do not jump ahead.
+- Do not repeat the last action without new evidence.
+- For requirements/design tasks, create the artifact once, inspect it, then TASK_DONE.
+- Do not modify LocalForge infrastructure files.
+- For WRITE: PARAM is filename, CONTENT is complete file content, INSTRUCTION is only a short description.
 """
+
+        event("QWEN", "controller call")
+        started_call = time.perf_counter()
+
         response = ask_agent(
             controller_prompt,
             max_tokens=3200,
             ctx=CONTEXT_SIZE,
         )
 
+        event(
+            "QWEN LATENCY",
+            f"{time.perf_counter() - started_call:.2f}s",
+        )
+        show("QWEN CONTROLLER", response)
+
         state = tag(response, "STATE", "IMPLEMENT").upper()
-        command = tag(response, "COMMAND", "").upper()
-        param = tag(response, "PARAM", "")
-        instruction = tag(response, "INSTRUCTION", "")
+        command = tag(response, "COMMAND").upper()
+        param = tag(response, "PARAM")
+        instruction = tag(response, "INSTRUCTION")
+        content = tag(response, "CONTENT")
+
+        print("\n----- QWEN DECISION -----", flush=True)
+        print("STATE:", state, flush=True)
+        print("COMMAND:", command, flush=True)
+        print("PARAM:", param, flush=True)
+        print("INSTRUCTION:", instruction, flush=True)
+        if command == "WRITE":
+            print("CONTENT LENGTH:", len(content), flush=True)
+        print("-------------------------", flush=True)
+
+        signature = action_signature(task_id, command, param)
+
+        # ----------------------------------------------------
+        # BOUNDED redundant-action guard
+        # ----------------------------------------------------
+        redundant = is_forbidden_action(command, param) or (
+            recent_actions and recent_actions[-1] == signature
+        )
+
+        if redundant:
+            terminal_banner("ANTI-LOOP RECOVERY")
+            recovery_counts[task_id] = recovery_counts.get(task_id, 0) + 1
+            event(
+                "REDUNDANT ACTION",
+                f"{command} {param} | recovery={recovery_counts[task_id]}/2",
+            )
+
+            # After two failed recovery attempts, stop asking the same
+            # model the same question. Use deterministic evidence.
+            if recovery_counts[task_id] >= 2:
+                transition = emergency_task_transition(
+                    task_id,
+                    task_title,
+                    last_action,
+                    last_result,
+                )
+                event("EMERGENCY TASK TRANSITION", transition)
+                result = transition
+                command = "TASK_DONE" if transition.startswith("TASK") and " DONE" in transition else "SKIP_TASK"
+                param = str(task_id)
+                signature = action_signature(task_id, command, param)
+            else:
+                recovery_response = ask_agent(
+                    controller_prompt
+                    + "\n\n"
+                    + recovery_prompt(
+                        task_id,
+                        task_title,
+                        last_action,
+                        last_result,
+                    ),
+                    max_tokens=2600,
+                    ctx=CONTEXT_SIZE,
+                )
+
+                show("QWEN FORCED RECOVERY", recovery_response)
+
+                recovered_state = tag(
+                    recovery_response,
+                    "STATE",
+                    "INSPECT",
+                ).upper()
+                recovered_command = tag(
+                    recovery_response,
+                    "COMMAND",
+                ).upper()
+                recovered_param = tag(
+                    recovery_response,
+                    "PARAM",
+                )
+                recovered_instruction = tag(
+                    recovery_response,
+                    "INSTRUCTION",
+                )
+                recovered_content = tag(
+                    recovery_response,
+                    "CONTENT",
+                )
+
+                recovered_signature = action_signature(
+                    task_id,
+                    recovered_command,
+                    recovered_param,
+                )
+
+                # Recovery MUST actually change the action.
+                if (
+                    is_forbidden_action(
+                        recovered_command,
+                        recovered_param,
+                    )
+                    or recovered_signature == signature
+                ):
+                    event(
+                        "RECOVERY FAILED",
+                        "Qwen returned the same/restricted action; "
+                        "deterministic transition will be used next.",
+                    )
+
+                    transition = emergency_task_transition(
+                        task_id,
+                        task_title,
+                        last_action,
+                        last_result,
+                    )
+                    event(
+                        "EMERGENCY TASK TRANSITION",
+                        transition,
+                    )
+
+                    if transition.startswith("TASK"):
+                        command = "TASK_DONE"
+                    else:
+                        command = "SKIP_TASK"
+
+                    param = str(task_id)
+                    instruction = transition
+                    content = ""
+                    result = transition
+                    signature = action_signature(
+                        task_id,
+                        command,
+                        param,
+                    )
+                else:
+                    state = recovered_state
+                    command = recovered_command
+                    param = recovered_param
+                    instruction = recovered_instruction
+                    content = recovered_content
+                    signature = recovered_signature
 
         if command == "DONE":
-            remaining, _ = get_current_task()
-            if remaining is None:
-                result = "DONE"
-                log_step(step, "MASTER", task_id, "DONE", result)
-                events.append(result)
-                break
-            result = f"ERROR: DONE rejected; task {remaining} remains open."
+            remaining, _ = current_task()
+            result = (
+                "DONE"
+                if remaining is None
+                else f"ERROR: DONE rejected; task {remaining} remains open."
+            )
         else:
-            result = dispatch(command, param, instruction, task_id)
+            result = dispatch(
+                command,
+                param,
+                instruction,
+                content,
+                task_id,
+            )
+
+        recent_actions.append(signature)
+        if len(recent_actions) > 25:
+            recent_actions = recent_actions[-25:]
+
+        last_action = f"{command} {param}".strip()
+        last_result = str(result)
+
+        show("TOOL RESULT", result)
 
         log_step(
             step,
@@ -327,12 +820,17 @@ Use TASK_DONE only when the current step has evidence of completion.
             f"{state}: {command} {param}",
             result,
         )
+
         events.append(
             f"STEP {step}: task={task_id} state={state} "
             f"command={command} result={result[:900]}"
         )
 
+        # ----------------------------------------------------
+        # Failure counter
+        # ----------------------------------------------------
         key = f"{task_id}:{command}:{param}".lower()
+
         failed = (
             result.startswith("ERROR")
             or result.startswith("[ERROR")
@@ -341,29 +839,81 @@ Use TASK_DONE only when the current step has evidence of completion.
 
         if failed:
             failure_counts[key] = failure_counts.get(key, 0) + 1
+
+            event(
+                "FAILURE COUNT",
+                f"{key} = {failure_counts[key]}/{MAX_SAME_FAILURES}",
+            )
+
             if failure_counts[key] >= MAX_SAME_FAILURES:
-                skip = mark_task(
+                skip_result = update_task(
                     task_id,
-                    skipped=True,
-                    detail=f"Rabbit-hole prevention after {MAX_SAME_FAILURES} repeated failures.",
+                    True,
+                    (
+                        f"Rabbit-hole prevention after "
+                        f"{MAX_SAME_FAILURES} repeated failures."
+                    ),
                 )
-                events.append(skip)
-                print("[RABBIT-HOLE]", skip)
-                print("[OLLAMA FLUSH]", unload_agent())
+
+                event("RABBIT-HOLE", skip_result)
+                event("OLLAMA FLUSH", unload_agent())
                 failure_counts.pop(key, None)
+
         else:
             failure_counts.pop(key, None)
 
+        # ----------------------------------------------------
+        # Task completed
+        # ----------------------------------------------------
         if command == "TASK_DONE" and result.startswith("TASK"):
-            next_id, _ = get_current_task()
-            update_current_task(next_id)
+            terminal_banner(
+                f"TASK {task_id} COMPLETED"
+            )
+
+            next_id, _ = current_task()
+            set_current_task(next_id)
+
+            event(
+                "NEXT TASK",
+                str(next_id) if next_id is not None else "NONE",
+            )
+
+            show_tasks()
 
             try:
-                events.append("RAG REFRESH: " + index_project())
+                refresh = index_project()
+                event("RAG REFRESH", refresh)
+                events.append(
+                    "RAG REFRESH: " + refresh
+                )
             except Exception as exc:
-                events.append(f"RAG REFRESH ERROR: {exc}")
+                event(
+                    "RAG REFRESH ERROR",
+                    str(exc),
+                )
+                events.append(
+                    f"RAG REFRESH ERROR: {exc}"
+                )
 
-            print("[OLLAMA FLUSH]", unload_agent())
+            event("OLLAMA FLUSH", unload_agent())
+
+    # --------------------------------------------------------
+    # PHASE 4: FINAL COMPILE
+    # --------------------------------------------------------
+    terminal_banner("PHASE 4/5 — FINAL COMPILE")
+
+    final_compile = run_command(
+        "python -m compileall -q ."
+    )
+    show("FINAL COMPILE", final_compile)
+    events.append(
+        "FINAL COMPILE: " + final_compile
+    )
+
+    # --------------------------------------------------------
+    # PHASE 5: REPORT
+    # --------------------------------------------------------
+    terminal_banner("PHASE 5/5 — FINAL REPORT")
 
     report = f"""# LocalForge Final Report
 
@@ -385,9 +935,19 @@ Model: {MODEL}
 ## Runtime Events
 {chr(10).join(events[-120:])}
 """
-    write_file("FINAL_REPORT.md", report)
-    print("[FINAL UNLOAD]", unload_agent())
-    print("LocalForge finished.")
+
+    report_result = write_file(
+        "FINAL_REPORT.md",
+        report,
+    )
+
+    show(
+        "FINAL REPORT WRITE",
+        report_result,
+    )
+
+    event("FINAL UNLOAD", unload_agent())
+    terminal_banner("LOCALFORGE FINISHED")
 
 
 if __name__ == "__main__":

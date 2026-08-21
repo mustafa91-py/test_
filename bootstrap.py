@@ -1,26 +1,61 @@
 from __future__ import annotations
-import importlib.util, subprocess, sys
+
+import importlib.util
+import subprocess
+import sys
 
 REQUIRED = {
-    'requests':'requests>=2.31.0',
-    'chromadb':'chromadb>=1.0.0',
-    'sentence_transformers':'sentence-transformers>=3.0.0',
-    'ddgs':'ddgs>=9.0.0',
-    'psutil':'psutil>=6.0.0',
-    'pytest':'pytest>=8.0.0',
+    "requests": "requests>=2.31.0",
+    "chromadb": "chromadb>=1.0.0",
+    "sentence_transformers": "sentence-transformers>=3.0.0",
+    "ddgs": "ddgs>=9.0.0",
+    "psutil": "psutil>=6.0.0",
+    "pytest": "pytest>=8.0.0",
 }
 
-def missing():
-    return [pkg for module,pkg in REQUIRED.items() if importlib.util.find_spec(module) is None]
 
-def ensure_dependencies():
-    pkgs = missing()
-    if not pkgs: return True
-    print('[BOOTSTRAP] Installing into:', sys.executable)
+def missing_packages() -> list[str]:
+    return [
+        package
+        for module, package in REQUIRED.items()
+        if importlib.util.find_spec(module) is None
+    ]
+
+
+def ensure_dependencies() -> bool:
+    missing = missing_packages()
+    if not missing:
+        return True
+
+    print("=" * 88)
+    print("[BOOTSTRAP] Missing dependencies detected")
+    print("[BOOTSTRAP] Python:", sys.executable)
+    print("[BOOTSTRAP] Installing:", ", ".join(missing))
+    print("=" * 88, flush=True)
+
     try:
-        subprocess.run([sys.executable,'-m','pip','install','--disable-pip-version-check',*pkgs], check=True)
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                *missing,
+            ],
+            check=True,
+        )
     except subprocess.CalledProcessError as exc:
-        print('[BOOTSTRAP] pip failed:', exc.returncode)
-        print(sys.executable, '-m pip install', ' '.join(pkgs))
+        print(f"[BOOTSTRAP ERROR] pip exit code: {exc.returncode}")
+        print(
+            f'"{sys.executable}" -m pip install {" ".join(missing)}'
+        )
         return False
-    return not missing()
+
+    still_missing = missing_packages()
+    if still_missing:
+        print("[BOOTSTRAP ERROR] Still missing:", ", ".join(still_missing))
+        return False
+
+    print("[BOOTSTRAP] Dependencies ready.", flush=True)
+    return True
