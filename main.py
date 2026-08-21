@@ -641,7 +641,7 @@ Rules:
 
         response = ask_agent(
             controller_prompt,
-            max_tokens=3200,
+            max_tokens=6400,
             ctx=CONTEXT_SIZE,
         )
 
@@ -707,7 +707,7 @@ Rules:
                         last_action,
                         last_result,
                     ),
-                    max_tokens=2600,
+                    max_tokens=6400,
                     ctx=CONTEXT_SIZE,
                 )
 
@@ -795,6 +795,26 @@ Rules:
                 if remaining is None
                 else f"ERROR: DONE rejected; task {remaining} remains open."
             )
+        elif command == "TASK_DONE":
+            evidence = (last_result or "").lower()
+            if not (
+                "auto-verify pass" in evidence
+                or "passed" in evidence
+                or "test passed" in evidence
+                or "exit=0" in evidence
+            ):
+                result = (
+                    "ERROR: TASK_DONE rejected. The immediately previous action "
+                    "must contain successful AUTO-VERIFY/TEST/CMD evidence."
+                )
+            else:
+                result = dispatch(
+                    command,
+                    param,
+                    instruction,
+                    content,
+                    task_id,
+                )
         else:
             result = dispatch(
                 command,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import platform
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -19,7 +20,6 @@ from db_manager import (
     set_file_cache,
     log_package_install,
 )
-from rag import CodeIndexer, CodeSearcher
 
 try:
     from ddgs import DDGS
@@ -118,6 +118,100 @@ def is_protected_file(filename: str) -> bool:
     return candidate in PROTECTED_FILES
 
 
+def _normalize_generated_content(filename: str, content: str) -> str:
+    """Remove accidental Markdown code fences from generated source files."""
+    text = str(content).replace("\r\n", "\n").replace("\r", "\n").strip()
+    suffix = Path(filename).suffix.lower()
+    source_suffixes = {".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".c", ".cpp", ".cs", ".go", ".rs"}
+
+    if suffix in source_suffixes:
+        match = re.fullmatch(
+            r"```(?:python|py|javascript|js|typescript|ts|java|c|cpp|csharp|cs|go|rust|rs)?\s*\n(.*?)\n```\s*",
+            text,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        if match:
+            text = match.group(1).strip()
+
+        # Common model artifact: a filename comment above the real source.
+        basename = Path(filename).name
+        first, *rest = text.split("\n")
+        if rest and re.fullmatch(rf"\s*#\s*{re.escape(basename)}\s*", first):
+            text = "\n".join(rest).lstrip()
+
+    return text + "\n"
+
+
+def verify_written_file(filename: str) -> str:
+    """Actually verify generated Python: syntax + tests or non-interactive execution."""
+    suffix = Path(filename).suffix.lower()
+    normalized = filename.replace("\\", "/").lstrip("./")
+    path = safe_path(filename)
+    if path.startswith("ERROR"):
+        return path
+
+    if suffix != ".py":
+        return "AUTO-VERIFY: skipped (not a Python source file)"
+
+    try:
+        compile_run = subprocess.run(
+            [sys.executable, "-m", "py_compile", path],
+            cwd=WORKSPACE,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        compile_output = ((compile_run.stdout or "") + (compile_run.stderr or "")).strip()
+        if compile_run.returncode != 0:
+            return f"ERROR: AUTO-VERIFY syntax failed for {normalized}\\n{compile_output}"
+
+        source = Path(path).read_text(encoding="utf-8", errors="ignore")
+        is_test = (
+            Path(path).name.startswith("test_")
+            or "pytest" in source.lower()
+            or normalized.lower().startswith("tests/")
+        )
+
+        # Interactive programs are syntax-checked here and must be explicitly
+        # executed by the agent with appropriate input using CMD/TEST.
+        if "input(" in source:
+            return (
+                f"AUTO-VERIFY: syntax OK for {normalized}; interactive input detected. "
+                "Run TEST/CMD with explicit input before TASK_DONE."
+            )
+
+        if is_test:
+            test_run = subprocess.run(
+                [sys.executable, "-m", "pytest", normalized, "-q"],
+                cwd=WORKSPACE,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        else:
+            test_run = subprocess.run(
+                [sys.executable, normalized],
+                cwd=WORKSPACE,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        output = ((test_run.stdout or "") + (test_run.stderr or "")).strip()
+        if test_run.returncode != 0:
+            return (
+                f"ERROR: AUTO-VERIFY execution failed for {normalized} "
+                f"(exit={test_run.returncode})\\n{output}"
+            )
+
+        return f"AUTO-VERIFY PASS: {normalized}\\n{output or '(no output)'}"
+
+    except subprocess.TimeoutExpired:
+        return f"ERROR: AUTO-VERIFY timeout for {normalized}"
+    except Exception as exc:
+        return f"ERROR: AUTO-VERIFY failed for {normalized}: {exc}"
+
+
 def write_file(filename: str, content: str) -> str:
     if is_protected_file(filename):
         return (
@@ -130,16 +224,21 @@ def write_file(filename: str, content: str) -> str:
         return path
 
     try:
+        cleaned = _normalize_generated_content(filename, content)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         Path(path).write_text(
-            str(content),
+            cleaned,
             encoding="utf-8",
             newline="\n",
         )
         digest = file_hash(path)
         if digest:
-            set_file_cache(rel(path), digest, str(content))
-        return f"SUCCESS: wrote {rel(path)}"
+            set_file_cache(rel(path), digest, cleaned)
+
+        verification = verify_written_file(filename)
+        if verification.startswith("ERROR:"):
+            return f"SUCCESS: wrote {rel(path)}\n{verification}"
+        return f"SUCCESS: wrote {rel(path)}\n{verification}"
     except Exception as exc:
         return f"ERROR: write failed: {exc}"
 
@@ -276,11 +375,19 @@ def search_web(query: str) -> str:
 
 
 def index_project() -> str:
-    return CodeIndexer().build()
+    try:
+        from rag import CodeIndexer
+        return CodeIndexer().build()
+    except Exception as exc:
+        return f"ERROR: RAG index failed: {exc}"
 
 
 def search_code(query: str) -> str:
-    return CodeSearcher().search(query)
+    try:
+        from rag import CodeSearcher
+        return CodeSearcher().search(query)
+    except Exception as exc:
+        return f"ERROR: semantic search failed: {exc}"
 
 
 def hardware_status() -> str:

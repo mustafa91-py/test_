@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import importlib.util
 import subprocess
 import sys
@@ -23,6 +24,8 @@ def missing_packages() -> list[str]:
 
 
 def ensure_dependencies() -> bool:
+    if os.getenv("LOCALFORGE_SKIP_BOOTSTRAP") == "1":
+        return True
     missing = missing_packages()
     if not missing:
         return True
