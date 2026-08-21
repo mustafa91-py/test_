@@ -1,0 +1,1 @@
+Implement the arithmetic operations within the `Arithmetic` class. Include methods for addition, subtraction, multiplication, and division. Ensure each method handles edge cases appropriately (e.g., division by zero).
